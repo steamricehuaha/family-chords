@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Family Chords</title>
+<style>
+  :root {
+    --bg: #120e18;
+    --ink: #f3effa;
+    --muted: #9d93b0;
+    --accent: #a855f7;
+    --accent-soft: #2a1d40;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    padding: 16px; min-height: 100vh;
+  }
+  main { max-width: 480px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 4px 0 14px; color: var(--accent); }
+  .section { margin-bottom: 22px; }
+  .label { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .controls { display: flex; gap: 10px; margin-bottom: 18px; }
+  button {
+    flex: 1; font-size: 16px; padding: 12px; border-radius: 12px; border: none;
+    background: var(--accent-soft); color: var(--ink); cursor: pointer;
+  }
+  button.primary { background: var(--accent); color: #fff; }
+  #noteName { font-size: 120px; font-weight: 800; line-height: 1; margin: 4px 0 4px; min-height: 120px; color: var(--ink); }
+  #noteInfo { color: var(--muted); font-size: 16px; min-height: 20px; }
+  #status { color: var(--muted); font-size: 14px; margin-top: 6px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; min-height: 24px; }
+  .chip {
+    font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--muted);
+  }
+  #keyLine { font-size: 26px; font-weight: 700; margin: 4px 0 6px; color: var(--accent); }
+  .chords { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 8px; }
+  .chord { text-align: center; padding: 10px 2px; border-radius: 14px; background: transparent; }
+  .chord .sol { font-size: 15px; color: var(--muted); }
+  .chord .name { font-size: 34px; font-weight: 700; margin: 2px 0; color: var(--ink); }
+  .chord .roman { font-size: 13px; color: var(--muted); }
+  .chord.best { background: var(--accent); }
+  .chord.best .sol, .chord.best .roman, .chord.best .name { color: #fff; }
+  .bars { display: grid; grid-template-columns: repeat(12, 1fr); gap: 4px; align-items: end; height: 70px; margin-top: 8px; }
+  .barCol { display: flex; flex-direction: column; justify-content: flex-end; height: 100%; }
+  .bar { background: var(--accent); border-radius: 4px 4px 0 0; min-height: 2px; }
+  .barLabels { display: grid; grid-template-columns: repeat(12, 1fr); gap: 4px; }
+  .barLabel { text-align: center; font-size: 11px; color: var(--muted); margin-top: 4px; }
+  @media (max-width: 360px) { .chord .name { font-size: 28px; } }
+  .hint { font-size: 13px; color: var(--muted); line-height: 1.4; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Family Chords</h1>
+
+  <div class="controls">
+    <button id="startBtn" class="primary">Start listening</button>
+    <button id="resetBtn">Reset</button>
+  </div>
+
+  <div class="section">
+    <div class="label">Hearing now</div>
+    <div id="noteName">—</div>
+    <div id="noteInfo">Tap Start and sing or play.</div>
+    <div id="status"></div>
+    <div class="chips" id="chips"></div>
+  </div>
+
+  <div class="section">
+    <div id="keyLine">—</div>
+    <div class="chords" id="chords"></div>
+  </div>
+
+  <div class="section">
+    <div class="bars" id="bars"></div>
+    <div class="barLabels" id="barLabels"></div>
+  </div>
+
+  <p class="hint">Works best in a quiet room. Mic processing is off so pitch stays accurate.</p>
+</main>
+
+<script src="app.js"></script>
+<script>
+(function () {
+  var FC = window.FamilyChords;
+  var FRAME_MS = 50;
+  var CLARITY_MIN = 0.85;
+  // Vibrato wobbles the pitch several times a second, so we smooth it:
+  // the note shown is the median pitch over the last SMOOTH_FRAMES (about 0.5 s).
+  var SMOOTH_FRAMES = 3;
+  // A note counts after it has held for STABLE_FRAMES (about 0.25 s).
+  var STABLE_FRAMES = 3;
+  var MAX_MISSES = 3;        // unclear frames in a row before the note is cut off
+  var STAY_SEMITONES = 0.8;  // how far (80 cents) the pitch may drift before the current note changes
+  var misses = 0;
+  var recentMidi = [];       // smoothed-input history (fractional MIDI values)
+  var RECENT_NOTES = 500;    // most notes kept for working out key and chord (the whole run in practice)
+  var recentPcs = [];        // pitch classes of the latest notes
+
+  var tally = new Array(12).fill(0);
+  var heard = [];            // recent stable notes (strings)
+  var candidate = null, streak = 0;
+  var audioCtx = null, analyser = null, stream = null, timer = null, buf = null;
+
+  var el = function (id) { return document.getElementById(id); };
+  var startBtn = el('startBtn');
+
+  // Build the 12 bars and labels once.
+  var barsEl = el('bars'), labelsEl = el('barLabels');
+  for (var i = 0; i < 12; i++) {
+    var col = document.createElement('div');
+    col.className = 'barCol';
+    var bar = document.createElement('div');
+    bar.className = 'bar';
+    bar.style.height = '2px';
+    col.appendChild(bar);
+    barsEl.appendChild(col);
+    var lab = document.createElement('div');
+    lab.className = 'barLabel';
+    lab.textContent = FC.NAMES[i];
+    labelsEl.appendChild(lab);
+  }
+
+  function renderBars() {
+    var max = Math.max.apply(null, tally.concat([1]));
+    var bars = barsEl.querySelectorAll('.bar');
+    for (var pc = 0; pc < 12; pc++) {
+      bars[pc].style.height = Math.max(2, (tally[pc] / max) * 70) + 'px';
+    }
+  }
+
+  function renderChips() {
+    var chips = el('chips');
+    chips.innerHTML = '';
+    heard.slice(-12).forEach(function (n) {
+      var s = document.createElement('span');
+      s.className = 'chip';
+      s.textContent = n;
+      chips.appendChild(s);
+    });
+  }
+
+  // All notes sung since Start/Reset, in order. Key and chord are worked out from the whole run.
+  function recentSet() {
+    return recentPcs.slice();
+  }
+
+  function renderKey() {
+    var key = FC.keyForTally(tally);
+    if (!key) {
+      el('keyLine').textContent = '—';
+      el('chords').innerHTML = '';
+      return;
+    }
+    var tonicName = FC.NAMES[key.tonic];
+    el('keyLine').textContent = tonicName + ' ' + key.mode;
+
+    var chords = FC.diatonicChords(key.tonic, key.mode);
+    var bestIdx = FC.chordIndexByTally(chords, tally);
+    console.log('FC key ' + tonicName + ' ' + key.mode + ' chord ' + chords[bestIdx].name + ' tally ' + tally.join(','));
+    var anyHeard = FC.chordFit(chords[bestIdx], tally) > 0;
+
+    var wrap = el('chords');
+    wrap.innerHTML = '';
+    chords.forEach(function (c, idx) {
+      var d = document.createElement('div');
+      d.className = 'chord' + (anyHeard && idx === bestIdx ? ' best' : '');
+      d.innerHTML = '<div class="sol"></div><div class="name"></div><div class="roman"></div>';
+      d.querySelector('.sol').textContent = c.solfege;
+      d.querySelector('.name').textContent = c.name;
+      d.querySelector('.roman').textContent = c.roman;
+      wrap.appendChild(d);
+    });
+  }
+
+  function addStableNote(midi) {
+    var n = FC.freqToNote(440 * Math.pow(2, (midi - 69) / 12));
+    console.log('FC note ' + n.name + n.octave);
+    tally[n.pc] += 1;
+    recentPcs.push(n.pc);
+    if (recentPcs.length > RECENT_NOTES) recentPcs.shift();
+    heard.push(n.name + n.octave);
+    renderChips();
+    renderBars();
+    renderKey();
+  }
+
+  function median(values) {
+    var s = values.slice().sort(function (a, b) { return a - b; });
+    var mid = Math.floor(s.length / 2);
+    return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+  }
+
+  function frame() {
+    if (!analyser) return;
+    analyser.getFloatTimeDomainData(buf);
+    var p = FC.detectPitch(buf, audioCtx.sampleRate);
+    if (!p || p.clarity < CLARITY_MIN) {
+      // One unclear frame (a breath, a consonant, a wobble) should not cut off the note.
+      misses++;
+      if (misses > MAX_MISSES) {
+        streak = 0; candidate = null; recentMidi = [];
+        el('noteName').textContent = '…';
+        el('noteInfo').textContent = 'Listening';
+      }
+      return;
+    }
+    misses = 0;
+    var raw = 69 + 12 * Math.log2(p.freq / 440);
+    if (recentMidi.length) {
+      var ref = median(recentMidi), d = raw - ref;
+      // The pitch detector sometimes reads exactly one octave off. Bring it back
+      // to the octave the singer is in (a real octave leap is not corrected).
+      if (Math.abs(Math.abs(d) - 12) < 1.5) {
+        raw -= 12 * Math.sign(d);
+        console.log('FC octave fix');
+      }
+    }
+    recentMidi.push(raw);
+    if (recentMidi.length > SMOOTH_FRAMES) recentMidi.shift();
+    var smoothMidi = median(recentMidi);
+    var smoothFreq = 440 * Math.pow(2, (smoothMidi - 69) / 12);
+    var n = FC.freqToNote(smoothFreq);
+    // Stay on the current note until the pitch is about 60 cents away from it,
+    // so wobble near a boundary doesn't turn into a new note.
+    if (candidate !== null && Math.abs(smoothMidi - candidate) < STAY_SEMITONES) {
+      n = FC.freqToNote(440 * Math.pow(2, (candidate - 69) / 12));
+      n.cents = Math.round((smoothMidi - candidate) * 100);
+    }
+    el('noteName').textContent = n.name;
+    el('noteInfo').textContent = n.name + n.octave + '  ·  ' + smoothFreq.toFixed(1) + ' Hz  ·  ' +
+      (n.cents >= 0 ? '+' : '') + n.cents + ' cents';
+
+    if (candidate === n.midi) {
+      streak++;
+    } else {
+      candidate = n.midi;
+      streak = 1;
+    }
+    if (streak === STABLE_FRAMES) addStableNote(n.midi);
+  }
+
+  async function openMic() {
+    // Try the accurate setup first, then a plain one, since some phones refuse the strict settings.
+    var attempts = [
+      { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } },
+      { audio: true }
+    ];
+    var lastErr = null;
+    for (var i = 0; i < attempts.length; i++) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(attempts[i]);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr;
+  }
+
+  function micHelp(err) {
+    var name = (err && err.name) || '';
+    var msg = (err && err.message) || '';
+    var hint;
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      hint = 'Microphone permission was denied. Allow the microphone for Family Chords in Android Settings, then try again.';
+    } else if (name === 'NotReadableError' || /audio source/i.test(msg)) {
+      hint = 'Android could not open the microphone. Another app may be using it (a call, recorder or voice assistant). Close that app, then try again.';
+    } else if (name === 'NotFoundError') {
+      hint = 'No microphone was found on this device.';
+    } else {
+      hint = 'Something went wrong starting the microphone.';
+    }
+    return hint + ' (' + (name || 'Error') + (msg ? ': ' + msg : '') + ')';
+  }
+
+  async function start() {
+    try {
+      stream = await openMic();
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      await audioCtx.resume();
+      var src = audioCtx.createMediaStreamSource(stream);
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 2048;
+      src.connect(analyser);
+      buf = new Float32Array(analyser.fftSize);
+      timer = setInterval(frame, FRAME_MS);
+      startBtn.textContent = 'Stop';
+      el('status').textContent = '';
+    } catch (err) {
+      // Release anything half-opened so the next attempt starts clean.
+      if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+      if (audioCtx) audioCtx.close();
+      stream = null; audioCtx = null; analyser = null;
+      el('status').textContent = micHelp(err);
+    }
+  }
+
+  function stop() {
+    clearInterval(timer); timer = null;
+    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+    if (audioCtx) audioCtx.close();
+    stream = null; audioCtx = null; analyser = null;
+    recentMidi = []; candidate = null; streak = 0; misses = 0;
+    startBtn.textContent = 'Start listening';
+    el('noteName').textContent = '—';
+    el('noteInfo').textContent = 'Stopped.';
+  }
+
+  startBtn.addEventListener('click', function () {
+    if (analyser) stop(); else start();
+  });
+  el('resetBtn').addEventListener('click', function () {
+    tally = new Array(12).fill(0);
+    heard = [];
+    recentPcs = [];
+    renderChips(); renderBars(); renderKey();
+  });
+
+  renderBars(); renderKey();
+})();
+</script>
+</body>
+</html>
